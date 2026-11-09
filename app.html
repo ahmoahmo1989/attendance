@@ -693,7 +693,8 @@ catch(e){document.documentElement.dataset.theme='azhar';}
     <div class="card" id="sc-p-list" hidden>
       <h2 data-ic="list">كل المواعيد</h2>
       <div class="row"><div><label for="sc-q">بحث</label><input id="sc-q" placeholder="مادة، محاضر، قاعة…"></div></div>
-      <p><button id="sc-xl-list" type="button" data-ic="download">تصدير القائمة</button></p>
+      <p><button id="sc-xl-list" type="button" data-ic="download">تصدير القائمة</button>
+        <button id="sc-del-all" type="button" class="danger keep" hidden style="margin-inline-start:6px">حذف كل المواعيد المعروضة</button></p>
       <div class="scroll"><table><thead><tr><th>اليوم</th><th>الوقت</th><th>المادة</th><th>الفرقة والقسم</th><th>المحاضر</th><th>القاعة</th><th>الطلاب / السعة</th><th></th></tr></thead><tbody id="sc-rows"></tbody></table></div>
     </div>
   </section>
@@ -1767,7 +1768,7 @@ function showRepPane(id) {
 [].forEach.call(document.querySelectorAll('#rep-tabs .opt'), function (b) { b.onclick = function () { showRepPane(b.dataset.pane); }; });
 
 /* ============ تقرير حضور فردي ============ */
-var indData = null;
+var indData = null, indOpen = {};
 function fillIndSubjects() {
   var sel = $('ind-subject'), cur = sel.value; sel.innerHTML = '';
   var o0 = el('option', '', 'كل المواد'); o0.value = ''; sel.appendChild(o0);
@@ -1810,7 +1811,7 @@ async function indLoad(seat, name) {
     if (!st) continue;
     var sj = subjects.filter(function (x) { return x.id === ids[i]; })[0] || { name: '—', level: '', term: '' };
     var present = st.marks.reduce(function (a, b) { return a + b; }, 0), total = fm.sessions.length;
-    parts.push({ subject: sj, sessions: fm.sessions, marks: st.marks, sus: st.sus, present: present, total: total, pct: total ? Math.round(present * 1000 / total) / 10 : null });
+    parts.push({ sid: ids[i], subject: sj, sessions: fm.sessions, marks: st.marks, sus: st.sus, present: present, total: total, pct: total ? Math.round(present * 1000 / total) / 10 : null });
   }
   if (!parts.length) { msg('ind-msg', 'لا توجد بيانات حضور لهذا الطالب في المواد المتاحة لك.', 'bad'); return; }
   parts.sort(function (a, b) { return a.subject.name.localeCompare(b.subject.name, 'ar'); });
@@ -1824,12 +1825,26 @@ async function indLoad(seat, name) {
     var tr = el('tr', p.total && p.pct < 75 ? 'low' : '');
     [p.subject.name, String(p.total), String(p.present), String(p.total - p.present), p.total ? p.pct + '%' : '—'].forEach(function (v) { tr.appendChild(el('td', '', v)); });
     sum.appendChild(tr);
-    var d = el('details'); d.style.marginTop = '10px';
+    var d = el('details'); d.style.marginTop = '10px'; if (indOpen[p.sid]) d.open = true;
+    d.addEventListener('toggle', function () { indOpen[p.sid] = d.open; });
     var sm = el('summary', '', p.subject.name + ' — التفاصيل (' + p.total + ' محاضرة)'); sm.style.cssText = 'cursor:pointer;font-weight:700'; d.appendChild(sm);
     var wrap = el('div', 'scroll'), t = el('table'), th = el('thead'), htr = el('tr'), tb = el('tbody');
-    ['التاريخ', 'الحالة'].forEach(function (h) { htr.appendChild(el('th', '', h)); }); th.appendChild(htr); t.appendChild(th);
+    ['التاريخ', 'الحالة', ''].forEach(function (h) { htr.appendChild(el('th', '', h)); }); th.appendChild(htr); t.appendChild(th);
     p.sessions.forEach(function (s, k) {
-      var tr2 = el('tr', p.marks[k] ? '' : 'low'); tr2.appendChild(el('td', '', s.label)); tr2.appendChild(el('td', '', p.marks[k] ? (p.sus[k] ? 'حاضر (مشتبه)' : 'حاضر') : 'غائب')); tb.appendChild(tr2);
+      var tr2 = el('tr', p.marks[k] ? '' : 'low'); tr2.appendChild(el('td', '', s.label)); tr2.appendChild(el('td', '', p.marks[k] ? (p.sus[k] ? 'حاضر (مشتبه)' : 'حاضر') : 'غائب'));
+      var atd = el('td');
+      if (p.marks[k] && s.id) {
+        var ab = el('button', 'danger keep', 'تحويل إلى غائب'), armed = false; ab.type = 'button'; ab.style.padding = '3px 10px';
+        ab.onclick = async function () {
+          if (!armed) { armed = true; ab.textContent = 'اضغط للتأكيد'; setTimeout(function () { armed = false; ab.textContent = 'تحويل إلى غائب'; }, 5000); return; }
+          ab.disabled = true;
+          var r = await sb.rpc('set_attendance_absent', { p_session: s.id, p_seat: String(seat) });
+          if (r.error) { ab.disabled = false; msg('ind-msg', /set_attendance_absent|PGRST202|42883|schema cache/i.test(r.error.message || '') ? 'شغّل ملف set_attendance_absent.sql في Supabase أولًا.' : errText(r.error), 'bad'); return; }
+          await indLoad(seat, name); msg('ind-msg', 'تم تحويل الطالب إلى غائب في محاضرة ' + s.label + '.', 'ok');
+        };
+        atd.appendChild(ab);
+      }
+      tr2.appendChild(atd); tb.appendChild(tr2);
     });
     t.appendChild(tb); wrap.appendChild(t); d.appendChild(wrap); det.appendChild(d);
   });
@@ -2753,14 +2768,21 @@ function renderSchGrid() {
   tb.appendChild(body);
 }
 
-function renderSchRows() {
-  var tb = $('sc-rows'); tb.innerHTML = '';
+// المواعيد المعروضة حاليًا في «كل المواعيد» (بعد فلتر البحث)
+function schFiltered() {
   var q = ($('sc-q').value || '').trim();
-  var list = schSlots.filter(function (t) {
+  return schSlots.filter(function (t) {
     if (!q) return true;
     var s = schSub(t), h = schHall(t.hall_id);
     return [s.name, s.level, s.term, s.lecturer_name, h && h.name, TT_DAYS[t.weekday]].join(' ').indexOf(q) > -1;
   });
+}
+function renderSchRows() {
+  var tb = $('sc-rows'); tb.innerHTML = '';
+  var list = schFiltered();
+  var canDel = !!(me && (me.role === 'admin' || me.role === 'coordinator'));
+  $('sc-del-all').hidden = !canDel || !list.length;
+  $('sc-del-all').textContent = ($('sc-q').value || '').trim() ? 'حذف المواعيد المعروضة (' + list.length + ')' : 'حذف كل المواعيد (' + list.length + ')';
   if (!list.length) { var tr0 = el('tr'), td0 = el('td', '', 'لا توجد مواعيد.'); td0.colSpan = 8; tr0.appendChild(td0); tb.appendChild(tr0); return; }
   list.forEach(function (t) {
     var s = schSub(t), h = schHall(t.hall_id), tr = el('tr');
@@ -2794,6 +2816,27 @@ function renderSchRows() {
   });
 }
 $('sc-q').addEventListener('input', renderSchRows);
+
+// حذف جماعي: يحذف المواعيد المعروضة (كلها لو لا يوجد بحث) بعد تأكيدين
+$('sc-del-all').onclick = async function () {
+  var list = schFiltered();
+  if (!list.length || !me || (me.role !== 'admin' && me.role !== 'coordinator')) return;
+  var filtered = !!($('sc-q').value || '').trim();
+  var what = filtered ? 'المواعيد المعروضة حاليًا (' + list.length + ' موعد)' : 'كل المواعيد (' + list.length + ' موعد)';
+  if (!window.confirm('سيتم حذف ' + what + ' نهائيًا ولا يمكن التراجع.\n\nتنبيه: الموعد المحفوظ هو الذي يُحسب عليه الحضور وتقرير البصمات، فحذفه يؤثر على الحساب.\n\nهل تريد المتابعة؟')) return;
+  var typed = window.prompt('للتأكيد النهائي اكتب كلمة: حذف');
+  if (typed == null || typed.trim() !== 'حذف') { msg('sc-msg', 'لم يتم الحذف (لم يُكتب التأكيد).', 'bad'); return; }
+  var btn = $('sc-del-all'); btn.disabled = true;
+  var ids = list.map(function (t) { return t.id; }), failed = 0, firstErr = null;
+  for (var i = 0; i < ids.length; i += 100) {
+    var r = await sb.from('timetable').delete().in('id', ids.slice(i, i + 100));
+    if (r.error) { failed += ids.slice(i, i + 100).length; firstErr = firstErr || r.error; }
+  }
+  btn.disabled = false;
+  if (failed) msg('sc-msg', 'تعذّر حذف ' + failed + ' موعد: ' + errText(firstErr), 'bad');
+  else msg('sc-msg', 'تم حذف ' + ids.length + ' موعد.', 'ok');
+  loadSchedule(true);
+};
 
 // التصدير الرسمي
 var SCH_MODE_LBL = { group: 'فرقة', hall: 'قاعة', lect: 'محاضر' };
